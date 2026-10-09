@@ -1645,7 +1645,9 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
             if (!params.continue_msg.reasoning_content.empty() &&
                 params.continue_msg.content.empty() &&
                 params.continue_msg.content_parts.empty()) {
-                params.continue_final_message = COMMON_CHAT_CONTINUATION_REASONING;
+                // If content is completely empty, default to CONTENT mode so the template
+                // renders the full message instead of truncating at the thinking boundary
+                params.continue_final_message = COMMON_CHAT_CONTINUATION_CONTENT;
             }
         }
     }

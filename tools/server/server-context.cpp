@@ -314,7 +314,7 @@ struct server_slot {
     bool spec_is_replay = false;
     std::mt19937 spec_synth_rng;
 
-    // TODO: move members that belong to the task (such as `generated`, `has_new_line`) to task_results_state
+    // TODO: move members that belong to the task (such as `generated_text`, `has_new_line`) to task_results_state
     //       see https://github.com/ggml-org/llama.cpp/pull/18283#issuecomment-3710175837
     std::unique_ptr<const server_task> task;
     std::unique_ptr<const server_task> task_prev; // used for debugging
@@ -3227,6 +3227,74 @@ private:
 
                     std::vector<char> packed;
                     try {
+                        // Trim the saved tokens back to the end of the last user message so the
+                        // saved state ends at a stable boundary. The generated assistant turn
+                        // (including any reasoning/thinking tokens) is dropped: after a restore,
+                        // the next request re-renders the full history and its token stream is
+                        // only guaranteed to match the saved one up to the last user message
+                        // (the assistant turn is rendered in "continuation" mode and, for
+                        // reasoning models, the client may not round-trip the thinking tokens
+                        // byte-for-byte). Keeping the saved stream aligned with the re-render
+                        // lets the LCP (get_common_prefix) match up to this boundary and the
+                        // rest is processed fresh.
+                        //
+                        // Boundary = end of the last user message, located via the message spans
+                        // of the task that produced this prompt. spans are populated from the
+                        // same token stream (slot->task->tokens == prompt prefix), so span
+                        // positions index slot->prompt.tokens directly. If no user message is
+                        // present (spans empty / non-chat prompt) the trim is skipped and the
+                        // full token list is saved (preserves existing behavior).
+                        //
+                        // NOTE: a save normally happens AFTER the turn has completed, at which
+                        // point slot->task has been moved to slot->task_prev and reset() has
+                        // nulled it. So prefer the live task, else fall back to the just-finished
+                        // one (task_prev). If neither is present, skip the trim entirely.
+                        const server_task * save_task = slot->task ? slot->task.get() : slot->task_prev.get();
+                        if (save_task) {
+                            const auto & spans = save_task->params.message_spans;
+                            const int32_t last_user_pos = spans.last_user_message_pos();
+                            if (last_user_pos >= 0) {
+                                for (const auto & span : spans.spans) {
+                                    if (span.role == COMMON_CHAT_ROLE_USER && (int32_t) span.pos == last_user_pos) {
+                                        // Message spans index the token vector, but KV cells are addressed by collapsed
+                                        // position: a media chunk occupies n_pos positions for n_tokens tokens, so a token
+                                        // index is not a valid seq_rm boundary once images are present. Convert via the
+                                        // canonical pos_next() helper so the KV trim, the checkpoint prune below and
+                                        // keep_first() all reference the same logical cut point (token index user_msg_end
+                                        // <-> position pos_boundary). For text-only prompts pos_next(n) == n, so the
+                                        // conversion is exact and behavior is unchanged.
+                                        const size_t  user_msg_end = span.pos + span.len;
+                                        const llama_pos pos_boundary = slot->prompt.tokens.pos_next((int64_t) user_msg_end);
+                                        const llama_pos pos_end      = slot->prompt.tokens.pos_next(-1);
+                                        if (pos_boundary > 0 && pos_boundary < pos_end) {
+                                            auto * mem = llama_get_memory(ctx_tgt);
+                                            if (llama_memory_seq_rm(mem, slot->id, pos_boundary, -1)) {
+                                                SLT_INF(*slot, "slot save: trimming KV cache from position %d to the end, tokens from %zu to %zu (last user message boundary)\n",
+                                                        pos_boundary, slot->prompt.tokens.size(), user_msg_end);
+                                                slot->prompt.tokens.keep_first(user_msg_end);
+                                                // Checkpoints covering the trimmed tail are stale: their KV cells no longer
+                                                // exist, so exclude them from the saved appendix. Deliberately inline rather
+                                                // than a shared helper: the runtime cleanup it mirrors (pos_max > pos_next) is
+                                                // upstream-owned code, and a local helper would only add rebase-conflict surface.
+                                                for (auto it = slot->prompt.checkpoints.begin(); it != slot->prompt.checkpoints.end();) {
+                                                    if ((*it)->pos_max > pos_boundary) {
+                                                        SLT_TRC(*slot, "slot save: excluding stale context checkpoint (pos_min = %d, pos_max = %d, pos_boundary = %d)\n",
+                                                                (*it)->pos_min, (*it)->pos_max, pos_boundary);
+                                                        it = slot->prompt.checkpoints.erase(it);
+                                                    } else {
+                                                        ++it;
+                                                    }
+                                                }
+                                            } else {
+                                                SLT_INF(*slot, "slot save: sequence removal at collapsed position %d (token index %zu) unsupported; saving full sequence (%zu tokens)\n",
+                                                        pos_boundary, user_msg_end, slot->prompt.tokens.size());
+                                            }
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                        }
                         packed = slot->prompt.tokens.serialize();
                     } catch (const std::exception & err) {
                         send_error(task, err.what(), ERROR_TYPE_NOT_SUPPORTED);
