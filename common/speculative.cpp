@@ -3315,6 +3315,26 @@ common_speculative_output_limits common_speculative_get_output_limits(
     };
 }
 
+// DFlash-family types share one draft context and every one of them needs the target to expose a
+// GPU-readable layer-input buffer (ctx_other device features). Single source of truth for membership,
+// used both by common_speculative_init's exclusivity check and by the all-CPU degradation predicate.
+static uint32_t common_speculative_dflash_family_mask() {
+    return (1u << COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH)  | (1u << COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) |
+           (1u << COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2) | (1u << COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR);
+}
+
+bool common_speculative_has_gpu_only_dflash_type(const common_params_speculative & spec) {
+    return (common_get_enabled_speculative_configs(spec.types) & common_speculative_dflash_family_mask()) != 0;
+}
+
+const char * common_speculative_dspark_allcpu_msg() {
+    return "dspark/dflash requires a GPU target (ctx_other); falling back to no speculative decoding\n";
+}
+
+void common_speculative_set_types_none(common_params_speculative & spec) {
+    spec.types = { COMMON_SPECULATIVE_TYPE_NONE };
+}
+
 // initialization of the speculative decoding system
 //
 common_speculative * common_speculative_init(common_params_speculative & params, uint32_t n_seq) {
@@ -3324,9 +3344,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         uint32_t enabled_configs = common_get_enabled_speculative_configs(params.types);
 
         // the DFlash family types share the draft context, so one run uses at most one of them
-        const uint32_t dflash_configs = enabled_configs & (
-                (1u << COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH)  | (1u << COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) |
-                (1u << COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2) | (1u << COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR));
+        const uint32_t dflash_configs = enabled_configs & common_speculative_dflash_family_mask();
         if (dflash_configs & (dflash_configs - 1)) {
             throw std::runtime_error("draft-dflash, draft-dflash2, draft-dspark and draft-lilicorr cannot be combined");
         }

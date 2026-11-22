@@ -1248,12 +1248,22 @@ private:
         params_base.n_outputs_max = output_limits.total;
         params_base.n_outputs_max_per_seq = output_limits.per_seq;
 
+        // BUG_0372: DSpark/dflash need the target to expose a GPU-readable layer-input buffer
+        // (ctx_other device features). With a fully-CPU target that path can't be established and
+        // graph build hard-asserts (llama-graph.cpp set_outputs) - degrade to plain decoding.
+        const bool dspark_allcpu_degrade = params_base.n_gpu_layers == 0 &&
+                common_speculative_has_gpu_only_dflash_type(params_base.speculative);
+        if (dspark_allcpu_degrade) {
+            SRV_WRN("%s", common_speculative_dspark_allcpu_msg());
+            common_speculative_set_types_none(params_base.speculative);
+        }
+
         const bool has_mmproj = !params.mmproj.path.empty();
         const bool has_draft = params.speculative.has_dft();
         const bool spec_mtp = std::find(params_base.speculative.types.begin(),
                                         params_base.speculative.types.end(),
                                         COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params_base.speculative.types.end();
-        const bool has_spec = has_draft || spec_mtp;
+        const bool has_spec = (has_draft || spec_mtp) && !dspark_allcpu_degrade;
 
         if (callback_state) {
             std::vector<std::string> stages = {"text_model"};
