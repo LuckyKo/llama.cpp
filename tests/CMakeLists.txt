@@ -165,6 +165,16 @@ if (NOT WIN32)
     )
 endif()
 
+# All-CPU DSpark/dflash must degrade to no-speculation instead of hard-asserting at graph
+# build. On-demand test needing large Inkling-2 GGUFs; it self-skips when inputs are absent, and the
+# "model backend" label keeps it out of the default fast CI.
+llama_test_cmd(
+    ${CMAKE_CURRENT_SOURCE_DIR}/test-dspark-all-cpu-degrade.sh
+    NAME test-dspark-all-cpu-degrade
+    LABEL "model backend"
+    WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+)
+
 if (LLAMA_LLGUIDANCE)
     llama_build_and_test(test-grammar-llguidance.cpp  LABEL "main behavior"  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-llama-bpe.gguf)
 endif ()

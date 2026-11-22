@@ -53,6 +53,18 @@ common_speculative * common_speculative_init(common_params_speculative & params,
 
 void common_speculative_free(common_speculative * spec);
 
+// returns true if any enabled speculative type belongs to the DFlash family (dflash/dflash2/dspark/
+// lilicorr). Those drafters need the target to expose a GPU-readable layer-input buffer (ctx_other
+// device features); a fully-CPU target cannot establish that path and graph build hard-asserts, so
+// callers should degrade to no-speculation instead of crashing.
+bool common_speculative_has_gpu_only_dflash_type(const common_params_speculative & spec);
+
+// the single message shared by every caller that degrades an all-CPU target off a DFlash-family drafter
+const char * common_speculative_dspark_allcpu_msg();
+
+// reset all speculative types to NONE - the canonical way to disable speculation from a params struct
+void common_speculative_set_types_none(common_params_speculative & spec);
+
 struct common_speculative_draft_params {
     // this flag is used to chain the drafts through all the available implementations
     // after the first successful draft from an implementation, we set it
