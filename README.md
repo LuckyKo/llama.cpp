@@ -17,6 +17,18 @@
 
 </div>
 
+## About this fork
+
+This is a personal fork of [llama.cpp](https://github.com/ggml-org/llama.cpp) used for a **local inference setup**. It tracks recent upstream `master` and carries a small set of **`llama-server` fixes needed by Agent Cascade (AC)**, the local agent runtime that consumes this build as a server backend.
+
+On top of upstream (active branch `local-features-latest`):
+
+- **Server slot save/restore** — corrects how session slots are saved and restored (KV trim at the collapsed position, checkpoint-appendix reuse) so multimodal sessions restore cleanly.
+- **Chat-template continuation** — fixes the jinja chat-template continuation path for reasoning-only turns.
+- **All-CPU speculative-decode guard** — degrades DSpark/DFlash speculative decoding to plain decoding when the target is fully CPU-resident, avoiding a graph-build assert (BUG_0372).
+
+Everything below this section is the unmodified upstream `llama.cpp` README.
+
 ## Description
 
 The main goal of `llama.cpp` is to enable LLM (and MLLM) inference with minimal setup and state-of-the-art performance on a wide range of hardware - locally and in the cloud.
