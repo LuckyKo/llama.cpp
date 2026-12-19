@@ -4615,82 +4615,88 @@ private:
                             if (n_past > 0 && n_past <= slot.prompt.n_tokens()) {
                                 const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
                                 if (pos_min == -1) {
-                                    SLT_ERR(slot, "n_past = %d, slot.prompt.tokens.size() = %d, seq_id = %d, pos_min = %d\n", n_past, (int) slot.prompt.tokens.size(), slot.id, pos_min);
-                                    GGML_ABORT("pos_min == -1, but n_past > 0 - should not happen: https://github.com/ggml-org/llama.cpp/pull/13833#discussion_r2116181237");
-                                }
+                                    // BUG_0001: KV seq is empty (e.g. a slot state restore that did not
+                                    // re-establish positions). Degrade to a full prompt re-process instead
+                                    // of aborting: clear the stale prompt and recompute from scratch.
+                                    SLT_WRN(slot, "n_past = %d, slot.prompt.tokens.size() = %d, seq_id = %d, pos_min = -1; KV seq empty, clearing prompt and re-processing from scratch\n", n_past, (int) slot.prompt.tokens.size(), slot.id);
+                                    slot.prompt_clear();
+                                    n_past   = 0;
+                                    pos_next = 0;
+                                } else {
 
-                                // when the prompt prefix does not match, print the tokens around the mismatch
-                                // this is useful for debugging prompt caching
-                                if (slots_debug) {
-                                    const int np0 = std::max<int>(n_past - slots_n_diff, 0);
-                                    const int np1 = std::min<int>(n_past + slots_n_diff + 2, std::min(slot.prompt.tokens.size(), slot.task->tokens.size()));
+                                    // when the prompt prefix does not match, print the tokens around the mismatch
+                                    // this is useful for debugging prompt caching
+                                    if (slots_debug) {
+                                        const int np0 = std::max<int>(n_past - slots_n_diff, 0);
+                                        const int np1 = std::min<int>(n_past + slots_n_diff + 2, std::min(slot.prompt.tokens.size(), slot.task->tokens.size()));
 
-                                    std::stringstream ss0;
-                                    std::stringstream ss1;
+                                        std::stringstream ss0;
+                                        std::stringstream ss1;
 
-                                    std::stringstream st0;
-                                    std::stringstream st1;
+                                        std::stringstream st0;
+                                        std::stringstream st1;
 
-                                    ss0 << "old: ... ";
-                                    ss1 << "new: ... ";
+                                        ss0 << "old: ... ";
+                                        ss1 << "new: ... ";
 
-                                    for (int i = np0; i < np1; i++) {
-                                        if (i == n_past) {
-                                            ss0 << " | ";
-                                            ss1 << " | ";
+                                        for (int i = np0; i < np1; i++) {
+                                            if (i == n_past) {
+                                                ss0 << " | ";
+                                                ss1 << " | ";
+                                            }
+
+                                            {
+                                                const auto token = slot.prompt.tokens[i];
+                                                const auto piece = token != LLAMA_TOKEN_NULL ? common_token_to_piece(ctx_tgt, token) : "[mtmd]";
+                                                ss0 << piece;
+                                                st0 << std::setw(8) << token;
+                                            }
+
+                                            {
+                                                const auto token = slot.task->tokens[i];
+                                                const auto piece = token != LLAMA_TOKEN_NULL ? common_token_to_piece(ctx_tgt, token) : "[mtmd]";
+                                                ss1 << piece;
+                                                st1 << std::setw(8) << token;
+                                            }
                                         }
 
-                                        {
-                                            const auto token = slot.prompt.tokens[i];
-                                            const auto piece = token != LLAMA_TOKEN_NULL ? common_token_to_piece(ctx_tgt, token) : "[mtmd]";
-                                            ss0 << piece;
-                                            st0 << std::setw(8) << token;
-                                        }
+                                        SLT_WRN(slot, "%s\n", ss0.str().c_str());
+                                        SLT_WRN(slot, "%s\n", ss1.str().c_str());
 
-                                        {
-                                            const auto token = slot.task->tokens[i];
-                                            const auto piece = token != LLAMA_TOKEN_NULL ? common_token_to_piece(ctx_tgt, token) : "[mtmd]";
-                                            ss1 << piece;
-                                            st1 << std::setw(8) << token;
+                                        SLT_WRN(slot, "%s\n", st0.str().c_str());
+                                        SLT_WRN(slot, "%s\n", st1.str().c_str());
+                                    }
+
+                                    auto reuse = slot.prompt.get_reuse(n_past, has_new_tokens, n_swa_reuse, pos_min);
+
+                                    if (reuse.ckpt) {
+                                        const auto & cur = *reuse.ckpt;
+
+                                        // restore the context checkpoint
+                                        if (!cur.load_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) ||
+                                            !cur.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
+                                            if (cur.id_task != -1) {
+                                                GGML_ABORT("failed to restore context checkpoint\n");
+                                            }
+                                            // restored from a slot file, not guaranteed to load - fall back to full prompt re-processing
+                                            SLT_WRN(slot, "%s", "failed to load context checkpoint restored from a slot file\n");
+                                            reuse = {};
+                                        } else {
+                                            // restore the draft's speculative state
+                                            common_speculative_set_state(spec.get(), slot.id, cur.data_spec);
+
+                                            SLT_TRC(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, reuse.n_past, (float) cur.size() / 1024 / 1024);
                                         }
                                     }
 
-                                    SLT_WRN(slot, "%s\n", ss0.str().c_str());
-                                    SLT_WRN(slot, "%s\n", ss1.str().c_str());
-
-                                    SLT_WRN(slot, "%s\n", st0.str().c_str());
-                                    SLT_WRN(slot, "%s\n", st1.str().c_str());
-                                }
-
-                                auto reuse = slot.prompt.get_reuse(n_past, has_new_tokens, n_swa_reuse, pos_min);
-
-                                if (reuse.ckpt) {
-                                    const auto & cur = *reuse.ckpt;
-
-                                    // restore the context checkpoint
-                                    if (!cur.load_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) ||
-                                        !cur.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
-                                        if (cur.id_task != -1) {
-                                            GGML_ABORT("failed to restore context checkpoint\n");
-                                        }
-                                        // restored from a slot file, not guaranteed to load - fall back to full prompt re-processing
-                                        SLT_WRN(slot, "%s", "failed to load context checkpoint restored from a slot file\n");
-                                        reuse = {};
-                                    } else {
-                                        // restore the draft's speculative state
-                                        common_speculative_set_state(spec.get(), slot.id, cur.data_spec);
-
-                                        SLT_TRC(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, reuse.n_past, (float) cur.size() / 1024 / 1024);
+                                    if (reuse.n_past == 0 && !reuse.ckpt) {
+                                        SLT_TRC(slot, "forcing full prompt re-processing due to lack of cache data (likely due to SWA or hybrid/recurrent memory, see %s)\n",
+                                                "https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055");
                                     }
-                                }
 
-                                if (reuse.n_past == 0 && !reuse.ckpt) {
-                                    SLT_TRC(slot, "forcing full prompt re-processing due to lack of cache data (likely due to SWA or hybrid/recurrent memory, see %s)\n",
-                                            "https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055");
+                                    pos_next = reuse.pos_next;
+                                    n_past   = reuse.n_past;
                                 }
-
-                                pos_next = reuse.pos_next;
-                                n_past   = reuse.n_past;
                             }
 
                             {
