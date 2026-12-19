@@ -3806,6 +3806,14 @@ private:
                         }
 
                         slot->prompt.clear();
+
+                        // BUG_0660 diagnostic: probe KV presence for this seq right after the real-pass
+                        // load and before installing the token stream. pos_min >= 0 here but -1 at the
+                        // first chat => cells landed then were lost later (fix in server-context.cpp);
+                        // -1 here => the KV load path never placed them (fix in llama-kv-cache.cpp).
+                        const llama_pos pos_min_after_load = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot->id);
+                        SLT_INF(*slot, "restore pos_min after load = %d (n_tokens=%zu)\n", pos_min_after_load, restored.size());
+
                         slot->prompt.tokens = std::move(restored);
                     } catch (const std::exception & err) {
                         slot->prompt_clear();
