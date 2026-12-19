@@ -3282,6 +3282,121 @@ private:
         return n_read;
     }
 
+    // the lora config that the saved state was produced with, appended after the draft state
+    // without it the reuse gates compare an empty config against the request's and wipe the restored kv on the
+    // next request (BUG_0654); the adapter pointer is not serializable, so it is re-resolved on load
+    static constexpr uint32_t SLOT_LORA_MAGIC   = 0x414f524c; // "LORA"
+    static constexpr uint32_t SLOT_LORA_VERSION = 1;
+
+    // returns false if the lora config could not be written completely
+    // written unconditionally (count 0 when the slot had no lora) so a "saved with no lora" file is identifiable in the
+    // bytes - it carries a count-0 appendix, unlike a file written before this fix, which carries no appendix at all
+    bool save_slot_lora(const std::string & filepath, const server_slot & slot, size_t & n_written) const {
+        n_written = 0;
+        std::ofstream ofs(filepath, std::ios::binary | std::ios::app);
+        if (!ofs) {
+            SLT_WRN(slot, "failed to append the lora config to '%s'\n", filepath.c_str());
+            return false;
+        }
+        const uint32_t magic   = SLOT_LORA_MAGIC;
+        const uint32_t version = SLOT_LORA_VERSION;
+        const uint32_t count   = (uint32_t) slot.prompt.lora.size();
+        ckpt_write(ofs, &magic,   sizeof(magic),   n_written);
+        ckpt_write(ofs, &version, sizeof(version), n_written);
+        ckpt_write(ofs, &count,   sizeof(count),   n_written);
+        // path + scale only; ptr is a runtime handle resolved from the live adapters on load
+        for (const auto & cur : slot.prompt.lora) {
+            ckpt_write_buf(ofs, cur.path, n_written);
+            ckpt_write(ofs, &cur.scale, sizeof(cur.scale), n_written);
+        }
+        ofs.flush();
+        if (!ofs) {
+            SLT_WRN(slot, "failed to append the lora config to '%s' - the appendix is incomplete\n", filepath.c_str());
+            return false;
+        }
+        if (count > 0) {
+            SLT_INF(slot, "appended %u lora config entries to '%s'\n", count, filepath.c_str());
+        }
+        return true;
+    }
+
+    // returns the number of bytes consumed, 0 if there is no usable appendix
+    // stamps slot->prompt.lora and slot->lora explicitly on every path so a warm slot never inherits the value
+    // that prompt.clear() left behind from the previous prompt (which could wrongly match the next request):
+    //   all entries re-resolve      -> the resolved config (live ptr + saved scale) on both members, reuse allowed
+    //   saved with lora, unresolved -> a sentinel into prompt.lora only (see below), so every gate clears
+    //   count 0 / no appendix       -> empty (matches a lora-free request, clears against a lora one, as before)
+    size_t load_slot_lora(const std::string & filepath, size_t offset, server_slot & slot) const {
+        auto stamp_empty = [&slot]() {
+            slot.prompt.lora.clear();
+            slot.lora.clear();
+        };
+        stamp_empty(); // default for a pre-fix or unusable appendix
+
+        std::ifstream ifs(filepath, std::ios::binary | std::ios::ate);
+        const size_t file_size = ifs ? (size_t) ifs.tellg() : 0;
+        if (!ifs || file_size < offset || !ifs.seekg(offset)) {
+            return 0;
+        }
+        const size_t n_avail = file_size - offset;
+        size_t n_read = 0;
+        uint32_t magic   = 0;
+        uint32_t version = 0;
+        uint32_t count   = 0;
+        if (!ckpt_read(ifs, &magic, sizeof(magic), n_read) || magic != SLOT_LORA_MAGIC) {
+            return 0; // no appendix (file predates this fix): empty was stamped above
+        }
+        if (!ckpt_read(ifs, &version, sizeof(version), n_read) || version != SLOT_LORA_VERSION ||
+            !ckpt_read(ifs, &count,   sizeof(count),   n_read)) {
+            SLT_WRN(slot, "invalid lora config appendix in '%s' - ignored\n", filepath.c_str());
+            return 0;
+        }
+        if (count == 0) {
+            // saved with no lora: the empty config round-trips as empty, behavior unchanged for lora-free engines
+            return n_read;
+        }
+        std::vector<common_adapter_lora_info> resolved;
+        for (uint32_t i = 0; i < count; ++i) {
+            std::string path;
+            float scale = 0.0f;
+            if (!ckpt_read_buf(ifs, path, n_avail, n_read) ||
+                !ckpt_read(ifs, &scale, sizeof(scale), n_read)) {
+                SLT_WRN(slot, "truncated lora config appendix in '%s' - ignored\n", filepath.c_str());
+                return 0;
+            }
+            // adopt the live adapter pointer for this path, keep the scale that was actually applied at save time
+            const common_adapter_lora_info * live = nullptr;
+            for (const auto & cur : params_base.lora_adapters) {
+                if (cur.path == path) {
+                    live = &cur;
+                    break;
+                }
+            }
+            if (live == nullptr || live->ptr == nullptr) {
+                // saved under lora but this adapter is gone (hot-swap or no --lora now): a genuine mismatch.
+                // stamp a single-entry sentinel into prompt.lora only. it is never equal to any request config,
+                // and because llama_adapter_get_alora_n_invocation_tokens(nullptr) returns 0 (llama-adapter.cpp),
+                // lora_all_alora(sentinel) is false and lora_get_enabled_ids(sentinel) is nonempty, so
+                // lora_should_clear_cache fires against any next - including a lora-free request, which an empty
+                // config would wrongly match. slot.lora stays empty: it is overwritten before any launch read.
+                SLT_WRN(slot, "saved lora '%s' from '%s' is not in the current config - the restored kv will be cleared\n",
+                        path.c_str(), filepath.c_str());
+                common_adapter_lora_info sentinel = {};
+                sentinel.scale = 1.0f; // nonzero: reads as an enabled, non-alora adapter (see above)
+                slot.prompt.lora = { sentinel };
+                return n_read;
+            }
+            common_adapter_lora_info entry = *live;
+            entry.scale = scale;
+            resolved.push_back(std::move(entry));
+        }
+        // every entry resolved against the live adapters: reuse is allowed iff the next request's config matches
+        slot.prompt.lora = resolved;
+        slot.lora = resolved;
+        SLT_INF(slot, "restored lora config (%zu loras) from '%s'\n", resolved.size(), filepath.c_str());
+        return n_read;
+    }
+
     // returns false to decline the task, it is offered again after the decode is done
     bool process_single_task(server_task && task, bool is_yielding) {
         // while yielding, an encode / decode is running and only reading the server state is safe
@@ -3627,6 +3742,12 @@ private:
                         break;
                     }
 
+                    size_t nwrite_lora = 0;
+                    if (!save_slot_lora(filepath, *slot, nwrite_lora)) {
+                        send_error(task, "Unable to save slot: incomplete lora config", ERROR_TYPE_SERVER);
+                        break;
+                    }
+
                     const int64_t t_end = ggml_time_us();
                     const double t_save_ms = (t_end - t_start) / 1000.0;
 
@@ -3636,7 +3757,7 @@ private:
                     res->filename = filename;
                     res->is_save  = true;
                     res->n_tokens = slot->prompt.tokens.size();
-                    res->n_bytes  = nwrite + nwrite_ckpt + nwrite_dft;
+                    res->n_bytes  = nwrite + nwrite_ckpt + nwrite_dft + nwrite_lora;
                     res->t_ms     = t_save_ms;
                     queue_results.send(std::move(res));
                 } break;
@@ -3695,6 +3816,8 @@ private:
                     // nread is the end offset of the llama state payload within the file
                     const size_t nread_ckpt = load_slot_checkpoints(filepath, nread, *slot);
                     const size_t nread_dft  = load_slot_draft(filepath, nread + nread_ckpt, *slot);
+                    // stamps prompt.lora / lora on every path so a warm slot does not reuse a stale config (BUG_0654)
+                    const size_t nread_lora = load_slot_lora(filepath, nread + nread_ckpt + nread_dft, *slot);
 
                     const int64_t t_end = ggml_time_us();
                     const double t_restore_ms = (t_end - t_start) / 1000.0;
@@ -3705,7 +3828,7 @@ private:
                     res->filename = filename;
                     res->is_save  = false;
                     res->n_tokens = slot->prompt.tokens.size();
-                    res->n_bytes  = nread + nread_ckpt + nread_dft;
+                    res->n_bytes  = nread + nread_ckpt + nread_dft + nread_lora;
                     res->t_ms     = t_restore_ms;
                     queue_results.send(std::move(res));
                 } break;
