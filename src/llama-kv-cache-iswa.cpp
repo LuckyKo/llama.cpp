@@ -256,6 +256,27 @@ bool llama_kv_cache_iswa::get_can_shift() const {
 
 void llama_kv_cache_iswa::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     kv_base->state_write(io, seq_id, flags);
+
+    // BUG_0660 (Defect B instrumentation, additive - no behavior change): before writing the SWA section,
+    // report what the live kv_swa sub-cache actually holds for this seq. If the non-empty count is 0 here,
+    // the empty SWA section was baked in at save time (eviction/cascade); if it is > 0 but the written
+    // section later reads back empty, the save path itself is at fault. get_cells/seq_* assert seq_id >= 0.
+    if (seq_id >= 0) {
+        uint32_t n_swa_nonempty = 0;
+        const auto & swa_cells = kv_swa->get_cells(seq_id);
+        for (uint32_t i = 0; i < swa_cells.size(); ++i) {
+            if (!swa_cells.is_empty(i) && swa_cells.seq_has(i, seq_id)) {
+                ++n_swa_nonempty;
+            }
+        }
+        LLAMA_LOG_WARN("%s: BUG_0660 save probe seq_id=%d kv_base[pos_min=%d pos_max=%d] "
+                "kv_swa[pos_min=%d pos_max=%d] nonempty_cells=%u\n",
+                __func__, (int) seq_id,
+                (int) kv_base->seq_pos_min(seq_id), (int) kv_base->seq_pos_max(seq_id),
+                (int) kv_swa->seq_pos_min(seq_id), (int) kv_swa->seq_pos_max(seq_id),
+                n_swa_nonempty);
+    }
+
     kv_swa ->state_write(io, seq_id, flags);
 }
 

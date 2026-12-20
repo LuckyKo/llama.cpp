@@ -3721,6 +3721,15 @@ private:
                         break;
                     }
 
+                    // BUG_0660 (Defect B instrumentation, additive - no behavior change): capture the
+                    // live KV seq bounds for this slot right before the state file is written. paired with
+                    // the iswa::state_write probe, this distinguishes whether the empty kv_swa section was
+                    // already baked in at save time (live seq_pos_min == -1) or is a save-path loss.
+                    SLT_WRN(*slot, "BUG_0660 save probe: prompt.tokens=%zu kv_seq_pos_min=%d kv_seq_pos_max=%d\n",
+                            slot->prompt.tokens.size(),
+                            (int) llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot->id),
+                            (int) llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot->id));
+
                     GGML_ASSERT(packed.size() % sizeof(llama_token) == 0);
                     const size_t nwrite = llama_state_seq_save_file(
                         ctx_tgt, filepath.c_str(), slot->id,
@@ -3807,14 +3816,32 @@ private:
 
                         slot->prompt.clear();
 
-                        // BUG_0660 diagnostic: probe KV presence for this seq right after the real-pass
-                        // load and before installing the token stream. pos_min >= 0 here but -1 at the
-                        // first chat => cells landed then were lost later (fix in server-context.cpp);
-                        // -1 here => the KV load path never placed them (fix in llama-kv-cache.cpp).
+                        // pos_min here reads the SWA sub-cache only (iswa::seq_pos_min); -1 with a full
+                        // kv_base means the saved file's SWA section is empty - degrade consistently;
+                        // do not treat as load-placement failure.
                         const llama_pos pos_min_after_load = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot->id);
                         SLT_INF(*slot, "restore pos_min after load = %d (n_tokens=%zu)\n", pos_min_after_load, restored.size());
 
-                        slot->prompt.tokens = std::move(restored);
+                        // BUG_0660 (Defect A): when an SWA-bearing model's restore leaves pos_min == -1
+                        // with a non-empty token stream, the SWA sub-cache the first-chat reuse guard
+                        // depends on did not land (the saved file's kv_swa section was empty) - so the
+                        // restored prefix is not reusable. Do not install it as reusable KV; put the slot
+                        // into the same cold-start state the first-chat BUG_0001 degrade produces. That
+                        // degrade does prompt_clear() (which also seq_rm's the whole seq) and resets the
+                        // n_past/pos_next locals; those locals are recomputed from the (now empty) prompt
+                        // on the next request, so prompt_clear() alone is the faithful slot-level mirror.
+                        // Gating on llama_model_n_layer_swa > 0 scopes the new behavior to models that
+                        // actually build an iswa sub-cache; a plain-cache restore with restored > 0 lands
+                        // kv_base cells, so pos_min >= 0 there and the install path is unchanged.
+                        // The first-chat BUG_0001 guard stays as the backstop for any other empty-seq case.
+                        if (pos_min_after_load == -1 && restored.size() > 0 &&
+                                llama_model_n_layer_swa(llama_get_model(ctx_tgt)) > 0) {
+                            SLT_WRN(*slot, "restore pos_min after load = -1 (n_tokens=%zu): SWA sub-cache empty, "
+                                    "clearing prompt and degrading to full re-process (BUG_0660)\n", restored.size());
+                            slot->prompt_clear();
+                        } else {
+                            slot->prompt.tokens = std::move(restored);
+                        }
                     } catch (const std::exception & err) {
                         slot->prompt_clear();
                         send_error(task, std::string("Unable to restore slot: ") + err.what(), ERROR_TYPE_INVALID_REQUEST);
