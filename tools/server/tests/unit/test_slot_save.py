@@ -1,6 +1,7 @@
 import pytest
 from utils import *
 import base64
+import os
 import requests
 import struct
 
@@ -924,3 +925,143 @@ def test_prompt_cache_swa_window(swa_window_server):
 
     assert cached["cache_n"]  == direct["cache_n"]
     assert cached["prompt_n"] == direct["prompt_n"]
+
+
+# BUG_0660 Fix A: a tiny SWA window so that a generated tail >= n_swa deterministically empties
+# kv_swa at the save-time trim to the last-user-message boundary (Defect B). A checkpoint at that
+# boundary survives the trim and must drive reuse after a restore that leaves the SWA sub-cache empty.
+N_SWA = 64
+
+
+@pytest.fixture
+def swa_wipe_server(tmp_path):
+    swa = ServerPreset.tinygemma3()
+    swa.override_kv = f"gemma3.attention.sliding_window=int:{N_SWA}"
+    swa.slot_save_path = str(tmp_path)
+    swa.temperature = 0.0
+    swa.cache_ram = 0
+    swa.n_slots = 1
+    swa.n_ubatch = 32
+    return swa
+
+
+WIPE_SYSTEM = "You are a helpful assistant."
+WIPE_U1 = "Summarize a story about a quick brown fox. " * 6
+WIPE_U2 = "And now translate it into French."
+
+
+def chat(server, messages, max_tokens, ignore_eos=False):
+    data = {
+        "messages": messages,
+        "max_tokens": max_tokens,
+        "temperature": 0.0,
+        "cache_prompt": True,
+    }
+    if ignore_eos:
+        data["ignore_eos"] = True
+    res = server.make_request("POST", "/chat/completions", data=data)
+    assert res.status_code == 200
+    return res.body
+
+
+def chat_cached_tokens(body):
+    return body["usage"]["prompt_tokens_details"]["cached_tokens"]
+
+
+def wipe_history(a1):
+    return [{"role": "system", "content": WIPE_SYSTEM},
+            {"role": "user", "content": WIPE_U1},
+            {"role": "assistant", "content": a1},
+            {"role": "user", "content": WIPE_U2}]
+
+
+# one chat whose generated tail is longer than n_swa, so the save trim wipes kv_swa.
+# returns (n_saved, path, a1) - a1 is the first assistant reply, needed to resend the exact
+# history after restore so the reused prefix retokenizes to the same tokens.
+def wipe_swa_save(server, filename):
+    a1 = chat(server, [{"role": "system", "content": WIPE_SYSTEM},
+                       {"role": "user", "content": WIPE_U1}], max_tokens=24) \
+        ["choices"][0]["message"]["content"]
+    b2 = chat(server, wipe_history(a1), max_tokens=128, ignore_eos=True)
+    assert b2["usage"]["completion_tokens"] >= N_SWA, \
+        "generated tail must be >= n_swa to force the save-time kv_swa wipe (Defect B)"
+
+    res = server.make_request("POST", "/slots/0?action=save", data={"filename": filename})
+    assert res.status_code == 200
+    path = os.path.join(server.slot_save_path, filename)
+    assert res.body["n_written"] == os.path.getsize(path)
+    return res.body["n_saved"], path, a1
+
+
+# parse_ckpt_appendix returns (start, end, target_data_offset); read pos_max (int32 at start+12)
+# and the target blob size (uint64 just before the target data), per the appendix layout.
+def ckpt_meta(data, ckpts):
+    return [(struct.unpack_from("<i", data, start + 12)[0],
+             struct.unpack_from("<Q", data, tgt - 8)[0]) for start, _, tgt in ckpts]
+
+
+# a wiped-SWA save keeps the last-user-message boundary checkpoint; after erase+restore the next
+# turn must reuse from it even though the live SWA sub-cache is empty (BUG_0660 Fix A).
+def test_slot_restore_boundary_checkpoint_reuse_after_swa_wipe(swa_wipe_server):
+    server = swa_wipe_server
+    server.start()
+
+    n_saved, path, a1 = wipe_swa_save(server, "wipe_slot.bin")
+
+    # the appendix must hold the boundary checkpoint, with a non-empty target state, strictly
+    # inside the saved range (it covers the state just before the last user message)
+    with open(path, "rb") as f:
+        data = f.read()
+    _, ckpts = parse_ckpt_appendix(data)
+    assert len(ckpts) >= 1
+    metas = ckpt_meta(data, ckpts)
+    assert any(pm < n_saved and ts > 0 for pm, ts in metas), \
+        "no context checkpoint covers the saved boundary with a non-empty target"
+    assert max(pm for pm, _ in metas) < n_saved
+
+    res = server.make_request("POST", "/slots/0?action=erase")
+    assert res.status_code == 200
+
+    res = server.make_request("POST", "/slots/0?action=restore", data={"filename": "wipe_slot.bin"})
+    assert res.status_code == 200
+
+    # same history + one new turn: reuse must come from the restored boundary checkpoint
+    hist = wipe_history(a1) + [{"role": "user", "content": "Make it shorter."}]
+    r3 = chat(server, hist, max_tokens=8)
+    cached = chat_cached_tokens(r3)
+    assert cached > 0, "expected checkpoint-driven reuse after restore with an empty SWA sub-cache"
+    # magnitude: only a small tail is re-evaluated - the checkpoint recovered most of the saved prefix
+    # (the control below shows the opposite: prompt_n == full prompt_tokens when nothing is reused)
+    assert r3["timings"]["prompt_n"] < n_saved // 4, \
+        "checkpoint-driven reuse must re-evaluate only a small tail, not the whole prompt"
+
+
+# a wiped-SWA save with no covering checkpoint must degrade loudly to a full re-process (no abort)
+# - the control: the same empty-SWA restore, but reuse is impossible without the boundary
+#   checkpoint, proving the wipe happened and that the checkpoint is the reuse source.
+def test_slot_restore_empty_swa_without_checkpoint_degrades(swa_wipe_server):
+    server = swa_wipe_server
+    server.start()
+
+    _, path, a1 = wipe_swa_save(server, "wipe_nockpt.bin")
+
+    # strip the checkpoint appendix so nothing covers the boundary: truncate at its offset
+    with open(path, "rb") as f:
+        data = f.read()
+    off, _ = parse_ckpt_appendix(data)
+    with open(path, "wb") as f:
+        f.write(data[:off])
+
+    res = server.make_request("POST", "/slots/0?action=erase")
+    assert res.status_code == 200
+
+    res = server.make_request("POST", "/slots/0?action=restore", data={"filename": "wipe_nockpt.bin"})
+    assert res.status_code == 200
+
+    # reuse is impossible without the checkpoint -> full re-process (cached == 0), still no abort.
+    hist = wipe_history(a1) + [{"role": "user", "content": "Make it shorter."}]
+    r3 = chat(server, hist, max_tokens=8)
+    assert chat_cached_tokens(r3) == 0, "without a covering checkpoint the empty-SWA restore must fully re-process"
+    # baseline for the positive test's magnitude claim: with no reuse the WHOLE prompt is re-evaluated
+    assert r3["timings"]["prompt_n"] == r3["usage"]["prompt_tokens"], \
+        "without a covering checkpoint the full prompt must be re-processed"

@@ -885,6 +885,13 @@ static void test_server_prompt_reuse(testing & t) {
         res = prompt.get_reuse(95, true, 8, pos_min);
         t.assert_true("cut at 95, no checkpoint", res.ckpt == nullptr);
         t.assert_equal("cut at 95, n_past", 0, res.n_past);
+
+        // empty live state (pos_min == -1, e.g. after a save that wiped kv_swa): must NOT be treated
+        // as "window already covers the boundary" - fall through and recover reuse from the checkpoint.
+        res = prompt.get_reuse(110, true, 8, -1);
+        t.assert_true("empty state, checkpoint recovered", res.ckpt && res.ckpt->pos_max == 99);
+        t.assert_equal("empty state, n_past", 99, res.n_past);
+        t.assert_equal("empty state, pos_next", 99, res.pos_next);
     });
 }
 

@@ -3791,6 +3791,7 @@ private:
                     std::string filepath = task.slot_action.filepath;
 
                     size_t nread = 0;
+                    size_t nread_ckpt = 0; // loaded inside the try, below, so the restore guard can consult it
                     try {
                         size_t n_packed = 0;
                         llama_tokens packed;
@@ -3822,23 +3823,36 @@ private:
                         const llama_pos pos_min_after_load = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot->id);
                         SLT_INF(*slot, "restore pos_min after load = %d (n_tokens=%zu)\n", pos_min_after_load, restored.size());
 
-                        // BUG_0660 (Defect A): when an SWA-bearing model's restore leaves pos_min == -1
-                        // with a non-empty token stream, the SWA sub-cache the first-chat reuse guard
-                        // depends on did not land (the saved file's kv_swa section was empty) - so the
-                        // restored prefix is not reusable. Do not install it as reusable KV; put the slot
-                        // into the same cold-start state the first-chat BUG_0001 degrade produces. That
-                        // degrade does prompt_clear() (which also seq_rm's the whole seq) and resets the
-                        // n_past/pos_next locals; those locals are recomputed from the (now empty) prompt
-                        // on the next request, so prompt_clear() alone is the faithful slot-level mirror.
-                        // Gating on llama_model_n_layer_swa > 0 scopes the new behavior to models that
-                        // actually build an iswa sub-cache; a plain-cache restore with restored > 0 lands
-                        // kv_base cells, so pos_min >= 0 there and the install path is unchanged.
-                        // The first-chat BUG_0001 guard stays as the backstop for any other empty-seq case.
+                        const size_t n_restored = restored.size(); // capture before a potential move below
+
+                        // BUG_0660 (Fix A): load the checkpoint appendix BEFORE the empty-SWA decision below so
+                        // get_reuse can answer "does any checkpoint cover the boundary?" (nread = end of the llama
+                        // state payload; the draft and lora blobs still load after the try).
+                        nread_ckpt = load_slot_checkpoints(filepath, nread, *slot);
+
+                        // pos_min == -1 with a non-empty token stream means the save-time trim wiped the saved
+                        // kv_swa (Defect B), NOT that nothing is reusable: get_reuse (canonical note in
+                        // server-slot-sched.cpp) recovers reuse from the boundary checkpoint. Install the tokens
+                        // and let it decide. The no-checkpoint branch stays loud (SLT_WRN) and prompt_clear()s, so
+                        // Defect A's restore-time behavior is preserved - including res->n_tokens == 0 below for
+                        // the full re-process. Gated on n_layer_swa > 0, so a plain-cache restore (pos_min >= 0)
+                        // takes the unchanged else path.
                         if (pos_min_after_load == -1 && restored.size() > 0 &&
                                 llama_model_n_layer_swa(llama_get_model(ctx_tgt)) > 0) {
-                            SLT_WRN(*slot, "restore pos_min after load = -1 (n_tokens=%zu): SWA sub-cache empty, "
-                                    "clearing prompt and degrading to full re-process (BUG_0660)\n", restored.size());
-                            slot->prompt_clear();
+                            // install first so get_reuse sees the real prefix; the save trim ends exactly at the
+                            // last-user-message boundary the checkpoint covers.
+                            slot->prompt.tokens = std::move(restored);
+                            const auto reuse = slot->prompt.get_reuse((int32_t) slot->prompt.tokens.size(),
+                                    /* has_new_tokens */ true, n_swa_reuse, pos_min_after_load);
+                            if (!reuse.ckpt) {
+                                SLT_WRN(*slot, "restore pos_min after load = -1 (n_tokens=%zu): SWA sub-cache empty and no covering "
+                                        "context checkpoint, clearing prompt and degrading to full re-process (BUG_0660)\n", n_restored);
+                                slot->prompt_clear();
+                            } else {
+                                SLT_INF(*slot, "restore: SWA sub-cache empty but a covering context checkpoint exists "
+                                        "at restore time (pos_min = %d, pos_max = %d); reuse is re-evaluated per request "
+                                        "(BUG_0660)\n", reuse.ckpt->pos_min, reuse.ckpt->pos_max);
+                            }
                         } else {
                             slot->prompt.tokens = std::move(restored);
                         }
@@ -3848,8 +3862,8 @@ private:
                         break;
                     }
 
-                    // nread is the end offset of the llama state payload within the file
-                    const size_t nread_ckpt = load_slot_checkpoints(filepath, nread, *slot);
+                    // context checkpoints are already loaded above (before the restore decision, so it could
+                    // consult them); the draft blob follows the checkpoint appendix at nread + nread_ckpt
                     const size_t nread_dft  = load_slot_draft(filepath, nread + nread_ckpt, *slot);
                     // stamps prompt.lora / lora on every path so a warm slot does not reuse a stale config (BUG_0654)
                     const size_t nread_lora = load_slot_lora(filepath, nread + nread_ckpt + nread_dft, *slot);
@@ -4772,10 +4786,15 @@ private:
 
                             if (n_past > 0 && n_past <= slot.prompt.n_tokens()) {
                                 const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
-                                if (pos_min == -1) {
-                                    // BUG_0001: KV seq is empty (e.g. a slot state restore that did not
-                                    // re-establish positions). Degrade to a full prompt re-process instead
-                                    // of aborting: clear the stale prompt and recompute from scratch.
+
+                                // pos_min == -1 alone does not forbid reuse - probe get_reuse first (canonical note
+                                // in server-slot-sched.cpp); BUG_0001's full re-process stays the fallback.
+                                auto reuse = slot.prompt.get_reuse(n_past, has_new_tokens, n_swa_reuse, pos_min);
+
+                                if (pos_min == -1 && !reuse.ckpt) {
+                                    // BUG_0001: KV seq is empty and no context checkpoint covers the shared
+                                    // prefix. Degrade to a full prompt re-process instead of aborting: clear the
+                                    // stale prompt and recompute from scratch.
                                     SLT_WRN(slot, "n_past = %d, slot.prompt.tokens.size() = %d, seq_id = %d, pos_min = -1; KV seq empty, clearing prompt and re-processing from scratch\n", n_past, (int) slot.prompt.tokens.size(), slot.id);
                                     slot.prompt_clear();
                                     n_past   = 0;
@@ -4825,8 +4844,6 @@ private:
                                         SLT_WRN(slot, "%s\n", st1.str().c_str());
                                     }
 
-                                    auto reuse = slot.prompt.get_reuse(n_past, has_new_tokens, n_swa_reuse, pos_min);
-
                                     if (reuse.ckpt) {
                                         const auto & cur = *reuse.ckpt;
 
@@ -4844,6 +4861,11 @@ private:
                                             common_speculative_set_state(spec.get(), slot.id, cur.data_spec);
 
                                             SLT_TRC(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, reuse.n_past, (float) cur.size() / 1024 / 1024);
+
+                                            if (pos_min == -1) {
+                                                // reuse recovered from a checkpoint despite the empty live SWA state (BUG_0660).
+                                                SLT_INF(slot, "replayed context checkpoint from an empty SWA sub-cache (BUG_0660); reuse continues from pos_next = %d\n", reuse.pos_next);
+                                            }
                                         }
                                     }
 

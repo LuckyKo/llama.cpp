@@ -29,7 +29,11 @@ server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_toke
     // a state or a checkpoint is useful when its pos_min is below this threshold
     const auto pos_min_thold = std::max(0, n_swa > 0 ? pos_eval - n_swa + 2 : pos_eval);
 
-    if (pos_min < pos_min_thold) {
+    // BUG_0660: pos_min == -1 means the live state is empty, not "the window already covers
+    // the boundary" - an empty state is never useful, so it must not take this shortcut. Fall
+    // through to the checkpoint scan instead (degrade if none covers the boundary). For
+    // pos_min >= 0 the shortcut is unchanged.
+    if (pos_min >= 0 && pos_min < pos_min_thold) {
         return res;
     }
 
