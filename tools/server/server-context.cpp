@@ -3725,7 +3725,7 @@ private:
                     // live KV seq bounds for this slot right before the state file is written. paired with
                     // the iswa::state_write probe, this distinguishes whether the empty kv_swa section was
                     // already baked in at save time (live seq_pos_min == -1) or is a save-path loss.
-                    SLT_WRN(*slot, "BUG_0660 save probe: prompt.tokens=%zu kv_seq_pos_min=%d kv_seq_pos_max=%d\n",
+                    SLT_DBG(*slot, "BUG_0660 save probe: prompt.tokens=%zu kv_seq_pos_min=%d kv_seq_pos_max=%d\n",
                             slot->prompt.tokens.size(),
                             (int) llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot->id),
                             (int) llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot->id));

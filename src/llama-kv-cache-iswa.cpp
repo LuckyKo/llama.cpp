@@ -269,7 +269,7 @@ void llama_kv_cache_iswa::state_write(llama_io_write_i & io, llama_seq_id seq_id
                 ++n_swa_nonempty;
             }
         }
-        LLAMA_LOG_WARN("%s: BUG_0660 save probe seq_id=%d kv_base[pos_min=%d pos_max=%d] "
+        LLAMA_LOG_DEBUG("%s: BUG_0660 save probe seq_id=%d kv_base[pos_min=%d pos_max=%d] "
                 "kv_swa[pos_min=%d pos_max=%d] nonempty_cells=%u\n",
                 __func__, (int) seq_id,
                 (int) kv_base->seq_pos_min(seq_id), (int) kv_base->seq_pos_max(seq_id),
